@@ -1,0 +1,48 @@
+[package]
+name = "s7commplus-rs"
+version = "0.2.0"
+edition = "2021"
+rust-version = "1.82"
+authors = ["Huishuo Tech <opensource@sh-huishuo.com>"]
+license = "Apache-2.0 OR MIT"
+readme = "README.md"
+homepage = "https://github.com/huishuo-infotech/s7commplus-rs"
+repository = "https://github.com/huishuo-infotech/s7commplus-rs"
+description = "Pure-Rust async Siemens S7CommPlus (S7-1200/1500/PLCSIM) protocol stack: TLS 1.3/1.2 (rustls), Non-TLS V3 CSI SessionKey, Plain V1, Legitimation, and online symbolic browsing"
+keywords = ["siemens", "s7", "s7commplus", "plc", "industrial"]
+categories = ["network-programming", "hardware-support", "asynchronous"]
+include = [
+    "/src/**",
+    "/examples/**",
+    "/tests/**",
+    "/Cargo.toml",
+    "/README.md",
+    "/CHANGELOG.md",
+    "/LICENSE-APACHE",
+    "/LICENSE-MIT",
+    "/NOTICE",
+    "/THIRD_PARTY_NOTICES.md",
+]
+
+[dependencies]
+tokio = { version = "1", features = ["net", "io-util", "time"] }
+bytes = "1"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+rustls-pki-types = { version = "1", features = ["std"] }
+webpki-roots = "1"
+aes = "0.8"
+cbc = { version = "0.1", features = ["alloc"] }
+hmac = "0.12"
+sha1 = "0.10"
+sha2 = "0.10"
+num-bigint-dig = "0.8"
+num-traits = "0.2"
+getrandom = "0.2"
+thiserror = "2"
+tracing = "0.1"
+
+[dev-dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "io-util"] }
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }

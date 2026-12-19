@@ -1,0 +1,23 @@
+s7commplus-rs
+Copyright 2026 Huishuo Tech (辉烁科技) and s7commplus-rs Contributors
+
+This product is dual-licensed under the Apache License, Version 2.0
+(LICENSE-APACHE) or the MIT License (LICENSE-MIT), at your option.
+
+This product includes software components and test fixtures adapted from
+the following MIT-licensed third-party open-source projects (see
+THIRD_PARTY_NOTICES.md for full verbatim copyright and permission notices):
+
+  1. s7commplus-rust — Copyright (c) 2026 Gijs Molenaar (MIT License)
+     https://github.com/gijzelaerr/s7commplus-rust
+
+  2. HarpoS7 — Copyright (c) 2024 bonk (MIT License)
+     https://github.com/bonk-dev/HarpoS7
+
+No GPL or LGPL code, binary assemblies, or preset dictionary data are
+included in this repository.
+
+Siemens, SIMATIC, S7-1200, S7-1500, S7-PLCSIM, and TIA Portal are
+registered trademarks of Siemens AG. This project is an independent,
+unofficial protocol implementation and is not affiliated with, endorsed by,
+or supported by Siemens AG.
