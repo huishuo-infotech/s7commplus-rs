@@ -2,6 +2,20 @@
 
 All notable changes to `s7commplus-rs` are documented in this file.
 
+## [0.3.0] - 2026-12-21
+
+### Added
+- **Native S7CommPlus Hardware Push Subscriptions (`src/pdu/subscription.rs`, `src/client.rs`)**:
+  - Added full `CreateObject(CLASS_SUBSCRIPTION = 1001)` wire encoding with `SubscriptionReferenceList` (`0x20` `ADDRESS_ARRAY`), `SubscriptionCycleTime`, `SubscriptionRouteMode` (`0x20` `ON_CHANGE_ONLY` true RBE push / `0x14` `CYCLIC_HEARTBEAT`), and `SubscriptionCreditLimit` (`-1` unlimited without retriggering, or `1..=255` flow-controlled credit window).
+  - Added `NotificationPdu` (`opcode::NOTIFICATION = 0x33`) encoder/decoder supporting S7-1500 `0x9B` VLQ item refs with microsecond PLC UTC timestamps, S7-1200 `0x92` fixed item refs, per-item access error codes (`0x03`/`0x13`/`0x0B`/`0x1B`), and optional Part-2 alarm objects.
+  - Added `S7CommPlusClient::create_subscription`, `set_subscription_credit_limit` (including fire-and-forget `transport_flags = 0x74`), `delete_subscription`, `try_recv_notification`, `recv_notification`, and `recv_notification_timeout` with multi-subscription demultiplexing by `subscription_object_id`.
+  - Hardware-verified on physical Siemens S7-1516 (`CPU 1516-3 PN/DP`, FW V02.09.04): `100.00 ms` quartz-locked native push, single 500-tag native subscription creation in `29.6 ms` with RBE delta pushes, concurrent multi-subscription + interleaved active `read_multi`, and clean `DeleteObject` slot recycling.
+- **100% Cancel-Safe Async TPKT/COTP Receive Path (`src/transport/cotp.rs`)**:
+  - Rewrote `CotpStream::recv_dt` to buffer partial TCP reads in `raw_read` via `AsyncReadExt::read_buf`, making `recv_notification()` and `recv_notification_timeout()` completely safe inside `tokio::select!` alongside concurrent RPCs.
+- **Expanded Tests (`tests/mock_plc_e2e.rs`, `tests/live_subscription.rs`)**:
+  - Added offline mock-PLC E2E test covering native subscription lifecycle, mid-TPKT-header split-frame cancel-safety, credit refresh, interleaved reads, and clean `DeleteObject`.
+  - Added `#[ignore]` hardware verification suite (`tests/live_subscription.rs`, configured via `S7PLUS_ADDR`).
+
 ## [0.2.0] - 2026-12-20
 
 ### Added

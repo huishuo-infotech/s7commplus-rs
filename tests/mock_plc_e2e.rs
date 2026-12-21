@@ -20,7 +20,8 @@ use s7commplus_rs::keyed::{hmac_sha256, seal_v3_payload};
 use s7commplus_rs::session_key::{self, KeyFamily};
 use s7commplus_rs::transport::wrap_cotp_dt;
 use s7commplus_rs::{
-    ActiveSecurityMode, ConnectOptions, ItemAddress, S7CommPlusClient, S7TagValue, TransportMode,
+    subscription_route_mode, ActiveSecurityMode, ConnectOptions, ItemAddress, NotificationPdu,
+    S7CommPlusClient, S7TagValue, SubscriptionOptions, TransportMode,
 };
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
@@ -994,4 +995,221 @@ async fn e2e_v3_csi_plcsim_feed_forward_and_s7_1200_v1_legitimation() {
     assert_eq!(c1200.protection_level(), Some(1));
     assert_eq!(c1200.resources().tags_per_read_max, 25);
     s1200_task.await.unwrap();
+}
+
+#[tokio::test]
+async fn e2e_native_subscription_push_credit_refresh_and_cancel_safe_select() {
+    use std::time::Duration;
+
+    let (client_stream, mut plc) = tokio::io::duplex(64 * 1024);
+    const SUB_OBJ_ID: u32 = 0x7000_0502;
+
+    let plc_task = tokio::spawn(async move {
+        // COTP CR/CC
+        let _cr = read_tpkt(&mut plc).await;
+        send_cotp_cc(&mut plc).await;
+
+        // CreateObject (NullServerSession) -> Plain V1
+        let (_, create_req) = recv_s7_frame(&mut plc).await;
+        let seq = u16::from_be_bytes([create_req[7], create_req[8]]);
+        send_s7_plain(
+            &mut plc,
+            protocol_version::V1,
+            &build_create_object_response(seq, "6ES7 516-3AN02-0AB0", None, None),
+        )
+        .await;
+
+        // SessionSetup
+        let (_, setup_req) = recv_s7_frame(&mut plc).await;
+        let seq = u16::from_be_bytes([setup_req[7], setup_req[8]]);
+        send_s7_plain(
+            &mut plc,
+            protocol_version::V2,
+            &build_simple_set_multi_ok(seq, None),
+        )
+        .await;
+
+        // SystemLimits
+        let (_, lim_req) = recv_s7_frame(&mut plc).await;
+        let seq = u16::from_be_bytes([lim_req[7], lim_req[8]]);
+        send_s7_plain(
+            &mut plc,
+            protocol_version::V1,
+            &build_get_multi_response(
+                seq,
+                &[
+                    (1, PValue::DInt(100)),
+                    (2, PValue::DInt(100)),
+                    (3, PValue::DInt(500)),
+                    (4, PValue::DInt(8000)),
+                    (5, PValue::DInt(1_048_576)),
+                ],
+                None,
+            ),
+        )
+        .await;
+
+        // CreateObject (CLASS_SUBSCRIPTION = 1001)
+        let (_, sub_req) = recv_s7_frame(&mut plc).await;
+        assert_eq!(
+            u16::from_be_bytes([sub_req[3], sub_req[4]]),
+            function_code::CREATE_OBJECT
+        );
+        let seq = u16::from_be_bytes([sub_req[7], sub_req[8]]);
+        let req_id = u32::from_be_bytes([sub_req[14], sub_req[15], sub_req[16], sub_req[17]]);
+        assert_eq!(req_id, MOCK_SESSION_ID2);
+
+        let mut sub_res = BytesMut::new();
+        build_response_header(&mut sub_res, function_code::CREATE_OBJECT, seq);
+        encode_u64_vlq(&mut sub_res, 0);
+        sub_res.put_u8(1);
+        encode_u32_vlq(&mut sub_res, SUB_OBJ_ID);
+        send_s7_plain(&mut plc, protocol_version::V1, &sub_res).await;
+
+        // Push initial notification #1 — deliberately split mid-TPKT header across a delay
+        // so the client's first short timeout cancels recv_notification mid-frame!
+        let n1 = NotificationPdu {
+            protocol_version: protocol_version::V1,
+            subscription_object_id: SUB_OBJ_ID,
+            unknown2: 0,
+            unknown3: 0,
+            unknown4: 0,
+            credit_tick: 1,
+            sequence_number: 1,
+            timestamp_us: Some(1_766_300_000_000_000),
+            change_counter: 1,
+            values: vec![(1, PValue::Bool(true)), (2, PValue::Word(100))],
+            item_errors: Vec::new(),
+            alarm_objects: Vec::new(),
+        };
+        let mut n1_body = BytesMut::new();
+        n1.encode(&mut n1_body);
+        let n1_wire = wrap_cotp_dt(&encode_single_frame(protocol_version::V1, &n1_body));
+        // Send first 5 bytes (partial TPKT+COTP header), wait 40ms so client timeout fires, then send rest!
+        plc.write_all(&n1_wire[..5]).await.unwrap();
+        plc.flush().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        plc.write_all(&n1_wire[5..]).await.unwrap();
+        plc.flush().await.unwrap();
+
+        // Expect fire-and-forget SetVariable(1053 = SubscriptionCreditLimit) with transport_flags=0x74
+        let (_, credit_req) = recv_s7_frame(&mut plc).await;
+        assert_eq!(
+            u16::from_be_bytes([credit_req[3], credit_req[4]]),
+            function_code::SET_VARIABLE
+        );
+        assert_eq!(credit_req[13], 0x74);
+
+        // Interleaved: send notification #2 BEFORE replying to GetMultiVariables!
+        let (_, read_req) = recv_s7_frame(&mut plc).await;
+        assert_eq!(
+            u16::from_be_bytes([read_req[3], read_req[4]]),
+            function_code::GET_MULTI_VARIABLES
+        );
+        let read_seq = u16::from_be_bytes([read_req[7], read_req[8]]);
+        let n2 = NotificationPdu {
+            protocol_version: protocol_version::V1,
+            subscription_object_id: SUB_OBJ_ID,
+            unknown2: 0,
+            unknown3: 0,
+            unknown4: 0,
+            credit_tick: 2,
+            sequence_number: 2,
+            timestamp_us: Some(1_766_300_000_100_000),
+            change_counter: 1,
+            values: vec![(2, PValue::Word(200))],
+            item_errors: Vec::new(),
+            alarm_objects: Vec::new(),
+        };
+        let mut n2_body = BytesMut::new();
+        n2.encode(&mut n2_body);
+        send_s7_plain(&mut plc, protocol_version::V1, &n2_body).await;
+        send_s7_plain(
+            &mut plc,
+            protocol_version::V1,
+            &build_get_multi_response(read_seq, &[(1, PValue::Word(200))], None),
+        )
+        .await;
+
+        // DeleteObject(SUB_OBJ_ID)
+        let (_, del_req) = recv_s7_frame(&mut plc).await;
+        assert_eq!(
+            u16::from_be_bytes([del_req[3], del_req[4]]),
+            function_code::DELETE_OBJECT
+        );
+        let del_seq = u16::from_be_bytes([del_req[7], del_req[8]]);
+        let del_obj = u32::from_be_bytes([del_req[14], del_req[15], del_req[16], del_req[17]]);
+        assert_eq!(del_obj, SUB_OBJ_ID);
+        let mut del_res = BytesMut::new();
+        build_response_header(&mut del_res, function_code::DELETE_OBJECT, del_seq);
+        encode_u64_vlq(&mut del_res, 0);
+        del_res.put_u32(SUB_OBJ_ID);
+        send_s7_plain(&mut plc, protocol_version::V1, &del_res).await;
+    });
+
+    let opts = ConnectOptions {
+        transport_mode: TransportMode::NonTls,
+        ..ConnectOptions::default()
+    };
+    let mut client = S7CommPlusClient::connect_with_stream(client_stream, "127.0.0.1", opts)
+        .await
+        .unwrap();
+
+    let items = vec![
+        ItemAddress::symbolic(ids::NATIVE_OBJECTS_THE_M_AREA_RID, vec![1]),
+        ItemAddress::symbolic(0x8A0E_0005, vec![2]),
+    ];
+    let handle = client
+        .create_subscription(
+            &items,
+            SubscriptionOptions {
+                cycle_time_ms: 100,
+                route_mode: subscription_route_mode::ON_CHANGE_ONLY,
+                credit_limit: 5,
+                delay_time_ms: None,
+                name: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(handle.object_id, SUB_OBJ_ID);
+
+    // First short timeout MUST cancel cleanly mid-TPKT header and return Ok(None) without losing bytes!
+    let early = client
+        .recv_notification_timeout(Duration::from_millis(15))
+        .await
+        .unwrap();
+    assert!(early.is_none());
+
+    // Subsequent recv_notification MUST reassemble the complete split notification intact!
+    let got1 = client
+        .recv_notification_timeout(Duration::from_millis(500))
+        .await
+        .unwrap()
+        .expect("notification #1");
+    assert_eq!(got1.subscription_object_id, SUB_OBJ_ID);
+    assert_eq!(
+        got1.values,
+        vec![(1, PValue::Bool(true)), (2, PValue::Word(100))]
+    );
+
+    // Fire-and-forget credit refresh
+    client
+        .set_subscription_credit_limit(SUB_OBJ_ID, 10, false)
+        .await
+        .unwrap();
+
+    // Interleaved read_multi must buffer notification #2 and return the read reply cleanly
+    let (vals, errs) = client.read_multi(&[items[1].clone()]).await.unwrap();
+    assert_eq!(errs, vec![0]);
+    assert_eq!(vals, vec![Some(PValue::Word(200))]);
+
+    let got2 = client
+        .try_recv_notification()
+        .unwrap()
+        .expect("buffered notification #2");
+    assert_eq!(got2.values, vec![(2, PValue::Word(200))]);
+
+    client.delete_subscription(SUB_OBJ_ID).await.unwrap();
+    plc_task.await.unwrap();
 }

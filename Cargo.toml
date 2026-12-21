@@ -1,6 +1,6 @@
 [package]
 name = "s7commplus-rs"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 rust-version = "1.82"
 authors = ["Huishuo Tech <opensource@sh-huishuo.com>"]

@@ -8,6 +8,7 @@ pub mod get_multi;
 pub mod init_ssl;
 pub mod set_multi;
 pub mod set_variable;
+pub mod subscription;
 pub mod substream;
 pub mod system_event;
 
@@ -21,6 +22,10 @@ pub use set_multi::{
     is_partial_error, SetMultiVariablesRequest, SetMultiVariablesResponse, SetTarget,
 };
 pub use set_variable::{SetVariableRequest, SetVariableResponse};
+pub use subscription::{
+    build_create_subscription_request, encode_subscription_reference_list, subscription_route_mode,
+    NotificationPdu, SubscriptionHandle, SubscriptionOptions,
+};
 pub use substream::{
     GetVarSubstreamedRequest, GetVarSubstreamedResponse, SetVarSubstreamedRequest,
 };

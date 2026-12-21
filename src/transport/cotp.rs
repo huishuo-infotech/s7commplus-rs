@@ -245,37 +245,53 @@ impl<S: AsyncRead + AsyncWrite + Unpin> CotpStream<S> {
     }
 
     /// Receive one complete COTP DT payload (skipping zero-payload keepalive DT frames).
+    ///
+    /// Cancel-safe: partial TCP reads are retained in `self.raw_read` across cancelled
+    /// `tokio::select!` or timeout polls so no TPKT/COTP frame boundary is ever lost.
     pub async fn recv_dt(&mut self) -> Result<Vec<u8>> {
         loop {
-            let mut hdr = [0u8; 4];
-            self.inner.read_exact(&mut hdr).await?;
-            if hdr[0] != TPKT_VERSION {
-                return Err(S7Error::Cotp(format!("bad TPKT magic 0x{:02X}", hdr[0])));
+            if self.raw_read.len() >= 4 {
+                if self.raw_read[0] != TPKT_VERSION {
+                    return Err(S7Error::Cotp(format!(
+                        "bad TPKT magic 0x{:02X}",
+                        self.raw_read[0]
+                    )));
+                }
+                let total_len = u16::from_be_bytes([self.raw_read[2], self.raw_read[3]]) as usize;
+                if total_len < TPKT_COTP_DT_HEADER_LEN {
+                    return Err(S7Error::Cotp(format!("TPKT length too small: {total_len}")));
+                }
+                if self.raw_read.len() >= total_len {
+                    let pkt = self.raw_read.split_to(total_len);
+                    let cotp_len = pkt[4];
+                    let cotp_pdu = pkt[5];
+                    if cotp_pdu == COTP_PDU_DR {
+                        return Err(S7Error::Cotp(
+                            "PLC sent COTP Disconnect Request (DR)".into(),
+                        ));
+                    }
+                    if cotp_len != 0x02 || cotp_pdu != COTP_PDU_DT {
+                        return Err(S7Error::Cotp(format!(
+                            "expected COTP DT (02 F0), got {cotp_len:02X} {cotp_pdu:02X}"
+                        )));
+                    }
+                    if total_len == TPKT_COTP_DT_HEADER_LEN {
+                        continue;
+                    }
+                    return Ok(pkt[TPKT_COTP_DT_HEADER_LEN..].to_vec());
+                }
             }
-            let total_len = u16::from_be_bytes([hdr[2], hdr[3]]) as usize;
-            if total_len < TPKT_COTP_DT_HEADER_LEN {
-                return Err(S7Error::Cotp(format!("TPKT length too small: {total_len}")));
+
+            if self.raw_read.capacity() - self.raw_read.len() < 4096 {
+                self.raw_read.reserve(4096);
             }
-            let mut cotp = [0u8; 3];
-            self.inner.read_exact(&mut cotp).await?;
-            if cotp[1] == COTP_PDU_DR {
-                return Err(S7Error::Cotp(
-                    "PLC sent COTP Disconnect Request (DR)".into(),
-                ));
-            }
-            if cotp[0] != 0x02 || cotp[1] != COTP_PDU_DT {
-                return Err(S7Error::Cotp(format!(
-                    "expected COTP DT (02 F0), got {:02X} {:02X}",
-                    cotp[0], cotp[1]
+            let n = self.inner.read_buf(&mut self.raw_read).await?;
+            if n == 0 {
+                return Err(S7Error::Io(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "COTP peer closed connection",
                 )));
             }
-            let payload_len = total_len - TPKT_COTP_DT_HEADER_LEN;
-            if payload_len == 0 {
-                continue;
-            }
-            let mut payload = vec![0u8; payload_len];
-            self.inner.read_exact(&mut payload).await?;
-            return Ok(payload);
         }
     }
 }

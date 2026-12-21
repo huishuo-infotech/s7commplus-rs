@@ -43,11 +43,13 @@ pub use codec::{
 pub use error::{Result, S7Error};
 pub use legitimation::LegitimationMode;
 pub use pdu::{
+    build_create_subscription_request, encode_subscription_reference_list, subscription_route_mode,
     CreateObjectRequest, CreateObjectResponse, DeleteObjectRequest, DeleteObjectResponse,
     ExploreRequest, ExploreResponse, GetMultiVariablesRequest, GetMultiVariablesResponse,
     GetVarSubstreamedRequest, GetVarSubstreamedResponse, InitSslRequest, InitSslResponse,
-    ItemAddress, SetMultiVariablesRequest, SetMultiVariablesResponse, SetTarget,
-    SetVarSubstreamedRequest, SetVariableRequest, SetVariableResponse, SystemEvent,
+    ItemAddress, NotificationPdu, SetMultiVariablesRequest, SetMultiVariablesResponse, SetTarget,
+    SetVarSubstreamedRequest, SetVariableRequest, SetVariableResponse, SubscriptionHandle,
+    SubscriptionOptions, SystemEvent,
 };
 pub use session_key::KeyFamily;
 pub use transport::TlsVerifyMode;

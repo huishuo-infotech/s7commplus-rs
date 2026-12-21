@@ -21,6 +21,10 @@
   - 完整递归展开嵌套 `Struct` / `UDT` / `FB` 及一维/多维数组（自动处理 `BBOOL` 8-bit 步长对齐与结构体数组 `.1` LID 插入）。
   - 纳秒级精度西门子 `Softdatatype` 编解码（`STRING`、`WSTRING`、`DATE`、`TIMEOFDAY`、`TIME`、`S5TIME`、`DATE_AND_TIME`、`LTIME`、`LTOD`、`LDT`、`DTL`、标量与数组），并按硬件写入规范（`WriteForm`）精确编码。
   - 经典非优化 DB 原始字节区间读写（`read_classic_db` / `write_classic_db`，`LID = [3, offset, len]`）。
+- **Native Hardware Push Subscriptions (`CLASS_SUBSCRIPTION = 1001` & `0x33 Notification`) / 原生硬件推送订阅**：
+  - 支持在会话 `SubscriptionContainer` 内创建原生推送订阅（`create_subscription`），支持 **`RouteMode = 0x20`（纯变更 RBE 硬件推送）** 与 **`0x14`（周期心跳）**，支持 **`CreditLimit = -1`（无限推送免续约）** 及有限额度流控（`set_subscription_credit_limit`）。
+  - 完整解码 `opcode::NOTIFICATION (0x33)`（含 S7-1500 微秒级 PLC UTC 时间戳、`0x9B` VLQ / S7-1200 `0x92` 项引用、逐点错误码与可选报警对象），支持单条连接内多订阅按 `subscription_object_id` 多路复用与 `delete_subscription` 槽位回收。
+  - `CotpStream::recv_dt` 与 `recv_notification()` 均实现 **100% Cancel-Safe**，可直接放入 `tokio::select!` 与并发 `read_multi` / `write_multi` 无锁共存。
 - **Protocol Conformance & Testability / 协议一致性与可测试性**：
   - 对齐 `s7commplus-lean` 线协议不变量与真实 S7-1500 `DB_AllTypes_Std` 浏览样本：支持 `0x80`/`0x90` 标志位、`opcode::RESPONSE2`、条件 `PObject::attribute_flags`、请求响应间交错 `SystemEvent (0xFE)` 与异步 `0x33` 通知缓存、严格 VLQ 溢出校验，以及按协商 `tags_per_read_max` + `max_request_bytes` 双约束自动分批。
   - `CotpStream<S>` 与 `S7CommPlusClient<S>` 均泛型化支持任意 `AsyncRead + AsyncWrite + Unpin`，支持基于 `tokio::io::duplex` 的零网络端到端仿真 PLC 测试。
@@ -44,7 +48,7 @@ Add `s7commplus-rs` to your `Cargo.toml` directly from GitHub:
 
 ```toml
 [dependencies]
-s7commplus-rs = { git = "https://github.com/huishuo-infotech/s7commplus-rs.git", tag = "v0.2.0" }
+s7commplus-rs = { git = "https://github.com/huishuo-infotech/s7commplus-rs.git", tag = "v0.3.0" }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
@@ -101,7 +105,45 @@ async fn main() -> s7commplus_rs::Result<()> {
 }
 ```
 
-### 2. Certificate Pinning or TIA Portal CA Verification (TLS Mode)
+### 2. Native Hardware Push Subscriptions (`0x33 Notification`, Zero Polling)
+
+```rust,no_run
+use s7commplus_rs::{ConnectOptions, S7CommPlusClient, SubscriptionOptions, TransportMode};
+use std::time::Duration;
+
+# async fn native_push_example() -> s7commplus_rs::Result<()> {
+let mut client = S7CommPlusClient::connect(
+    "10.10.10.10:102",
+    ConnectOptions {
+        transport_mode: TransportMode::Auto,
+        ..ConnectOptions::default()
+    },
+)
+.await?;
+
+let catalog = client.browse_symbols().await?;
+let speed = catalog.resolve("MotorCtrl.Speed").unwrap().clone();
+
+// RouteMode = 0x20 (ON_CHANGE_ONLY RBE) + CreditLimit = -1 (unlimited, zero retriggering)
+let sub = client
+    .create_subscription(&[speed.address()], SubscriptionOptions::with_cycle_ms(100))
+    .await?;
+
+while let Some(noti) = client.recv_notification_timeout(Duration::from_secs(5)).await? {
+    if noti.subscription_object_id == sub.object_id {
+        for (item_ref, pval) in &noti.values {
+            println!("item#{item_ref} = {:?}", speed.decode_pvalue(pval));
+        }
+    }
+}
+
+client.delete_subscription(sub.object_id).await?;
+client.disconnect().await?;
+# Ok(())
+# }
+```
+
+### 3. Certificate Pinning or TIA Portal CA Verification (TLS Mode)
 
 ```rust,no_run
 use s7commplus_rs::{ConnectOptions, S7CommPlusClient, TlsVerifyMode, TransportMode};
@@ -126,7 +168,7 @@ client.disconnect().await?;
 # }
 ```
 
-### 3. CLI Example / 命令行示例
+### 4. CLI Example / 命令行示例
 
 ```bash
 # Default TLS mode — list DataBlocks and read sample items
@@ -157,7 +199,7 @@ src/
 ├── keyed.rs           # V3 HMAC-SHA256 framing, 3-mode FragmentVerifier, SessionKey & PAOM helpers
 ├── legitimation.rs    # Firmware-aware TLS Legacy (SHA-1 XOR) & TLS 1.3 New UMAC (AES-256-CBC)
 ├── codec/             # VLQ, PValue, PObject, PDU fragmentation & reassembly
-├── pdu/               # CreateObject, InitSsl, Explore, Get/SetMultiVariables, Substreamed, SystemEvent
+├── pdu/               # CreateObject, InitSsl, Explore, Get/SetMultiVariables, Subscription, Substreamed, SystemEvent
 ├── browse.rs          # Global symbolic tree & TypeInfo/UDT/Array/BBOOL recursive resolution
 ├── catalog.rs         # SymbolCatalog, path normalization, wire_type & WriteForm rules
 ├── values.rs          # Typed S7TagValue codecs (Strings, Date/Time, LTIME/LDT/DTL, arrays)

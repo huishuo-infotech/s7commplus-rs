@@ -25,11 +25,12 @@ use crate::keyed::{
 };
 use crate::legitimation::{self, LegitimationMode};
 use crate::pdu::{
-    CreateObjectRequest, CreateObjectResponse, DeleteObjectRequest, DeleteObjectResponse,
-    ExploreRequest, ExploreResponse, GetMultiVariablesRequest, GetMultiVariablesResponse,
-    GetVarSubstreamedRequest, GetVarSubstreamedResponse, InitSslRequest, InitSslResponse,
-    ItemAddress, SetMultiVariablesRequest, SetMultiVariablesResponse, SetTarget,
-    SetVarSubstreamedRequest, SetVariableRequest, SetVariableResponse, SystemEvent,
+    build_create_subscription_request, CreateObjectRequest, CreateObjectResponse,
+    DeleteObjectRequest, DeleteObjectResponse, ExploreRequest, ExploreResponse,
+    GetMultiVariablesRequest, GetMultiVariablesResponse, GetVarSubstreamedRequest,
+    GetVarSubstreamedResponse, InitSslRequest, InitSslResponse, ItemAddress, NotificationPdu,
+    SetMultiVariablesRequest, SetMultiVariablesResponse, SetTarget, SetVarSubstreamedRequest,
+    SetVariableRequest, SetVariableResponse, SubscriptionHandle, SubscriptionOptions, SystemEvent,
 };
 use crate::session_key::plcsim::{PlcsimDraws, PlcsimLegitimationDraws};
 use crate::session_key::{self, BlobDraws, BlobError, KeyFamily, LegitimationDraws};
@@ -200,7 +201,9 @@ pub struct S7CommPlusClient<S = TcpStream> {
     test_key_seed: Option<[u8; 24]>,
     renewing: bool,
     pre_legitimized: bool,
-    notifications: VecDeque<Vec<u8>>,
+    notifications: VecDeque<(u8, Vec<u8>)>,
+    next_subscription_rid: u32,
+    subscription_change_counter: u8,
     type_info_cache: HashMap<u32, TypeObject>,
     symbol_catalog: Option<SymbolCatalog>,
 }
@@ -414,6 +417,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> S7CommPlusClient<S> {
             renewing: false,
             pre_legitimized: false,
             notifications: VecDeque::new(),
+            next_subscription_rid: 0x7FFF_C001,
+            subscription_change_counter: 1,
             type_info_cache: HashMap::new(),
             symbol_catalog: None,
         };
@@ -687,9 +692,62 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> S7CommPlusClient<S> {
         self.symbol_catalog.as_ref()
     }
 
-    /// Pop the next buffered asynchronous notification (`opcode::NOTIFICATION = 0x33`), if any.
+    /// Pop the next buffered raw asynchronous notification (`opcode::NOTIFICATION = 0x33`), if any.
     pub fn take_notification(&mut self) -> Option<Vec<u8>> {
-        self.notifications.pop_front()
+        self.notifications.pop_front().map(|(_, payload)| payload)
+    }
+
+    /// Decode and pop the next buffered [`NotificationPdu`] without performing network I/O.
+    pub fn try_recv_notification(&mut self) -> Result<Option<NotificationPdu>> {
+        match self.notifications.pop_front() {
+            Some((proto_ver, payload)) => Ok(Some(NotificationPdu::decode(proto_ver, &payload)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Await the next native S7CommPlus push notification (`opcode::NOTIFICATION = 0x33`).
+    ///
+    /// First drains any notifications buffered during interleaved request/response RPCs,
+    /// then waits indefinitely on the underlying transport without firing `io_timeout`.
+    ///
+    /// **Cancel-safe**: safe to drive inside `tokio::select!` alongside concurrent RPCs.
+    pub async fn recv_notification(&mut self) -> Result<NotificationPdu> {
+        if let Some((proto_ver, payload)) = self.notifications.pop_front() {
+            return NotificationPdu::decode(proto_ver, &payload);
+        }
+        loop {
+            let pdu = self.recv_pdu_filtered_unbounded().await?;
+            match pdu.payload.first().copied() {
+                Some(opcode::NOTIFICATION) => {
+                    return NotificationPdu::decode(pdu.protocol_version, &pdu.payload);
+                }
+                Some(other_op) => {
+                    debug!(
+                        opcode = format_args!("0x{other_op:02X}"),
+                        len = pdu.payload.len(),
+                        "ignoring non-notification PDU while awaiting subscription push"
+                    );
+                }
+                None => {}
+            }
+        }
+    }
+
+    /// Await the next native S7CommPlus push notification up to `wait`.
+    ///
+    /// Returns `Ok(None)` if no notification arrives before `wait` elapses.
+    /// **Cancel-safe**: partial TCP/TLS reads are preserved across timeout cancellation.
+    pub async fn recv_notification_timeout(
+        &mut self,
+        wait: Duration,
+    ) -> Result<Option<NotificationPdu>> {
+        if let Some((proto_ver, payload)) = self.notifications.pop_front() {
+            return Ok(Some(NotificationPdu::decode(proto_ver, &payload)?));
+        }
+        match timeout(wait, self.recv_notification()).await {
+            Ok(res) => res.map(Some),
+            Err(_) => Ok(None),
+        }
     }
 
     /// Data request `QualifierForm`: `Fixed` on plain V1, `Vlq` on TLS V2 and V1 SessionKey V3.
@@ -786,9 +844,22 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> S7CommPlusClient<S> {
     /// Receive one complete assembled PDU from `rx_stream`, verifying V3 HMAC fragments when
     /// a SessionKey is active and consuming non-fatal `SystemEvent` (`0xFE`) frames.
     async fn recv_pdu_filtered(&mut self) -> Result<AssembledPdu> {
+        self.recv_pdu_filtered_inner(true).await
+    }
+
+    /// Unbounded (no `io_timeout`) variant of `recv_pdu_filtered` for idle notification listening.
+    async fn recv_pdu_filtered_unbounded(&mut self) -> Result<AssembledPdu> {
+        self.recv_pdu_filtered_inner(false).await
+    }
+
+    async fn recv_pdu_filtered_inner(&mut self, bounded: bool) -> Result<AssembledPdu> {
         let mut system_events = 0usize;
         loop {
-            let pdu = self.recv_pdu_raw().await?;
+            let pdu = if bounded {
+                self.recv_pdu_raw().await?
+            } else {
+                self.recv_pdu_raw_unbounded().await?
+            };
             if pdu.protocol_version == protocol_version::SYSTEM_EVENT {
                 system_events += 1;
                 if system_events > MAX_SYSTEM_EVENTS {
@@ -841,28 +912,28 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> S7CommPlusClient<S> {
         }
     }
 
-    async fn recv_pdu_raw(&mut self) -> Result<AssembledPdu> {
-        let fut = async {
-            loop {
-                match assemble_from_stream(&self.rx_stream)? {
-                    StreamAssembly::Complete { pdu, consumed } => {
-                        self.rx_stream.drain(..consumed);
-                        return Ok(pdu);
+    async fn recv_pdu_raw_unbounded(&mut self) -> Result<AssembledPdu> {
+        loop {
+            match assemble_from_stream(&self.rx_stream)? {
+                StreamAssembly::Complete { pdu, consumed } => {
+                    self.rx_stream.drain(..consumed);
+                    return Ok(pdu);
+                }
+                StreamAssembly::Incomplete => {
+                    if self.rx_stream.len() > MAX_MESSAGE_BYTES {
+                        return Err(S7Error::Protocol(
+                            "S7CommPlus reply exceeded 16 MiB limit".into(),
+                        ));
                     }
-                    StreamAssembly::Incomplete => {
-                        if self.rx_stream.len() > MAX_MESSAGE_BYTES {
-                            return Err(S7Error::Protocol(
-                                "S7CommPlus reply exceeded 16 MiB limit".into(),
-                            ));
-                        }
-                        let chunk = self.channel.recv_raw().await?;
-                        self.rx_stream.extend_from_slice(&chunk);
-                    }
+                    let chunk = self.channel.recv_raw().await?;
+                    self.rx_stream.extend_from_slice(&chunk);
                 }
             }
-        };
+        }
+    }
 
-        timeout(self.io_timeout, fut)
+    async fn recv_pdu_raw(&mut self) -> Result<AssembledPdu> {
+        timeout(self.io_timeout, self.recv_pdu_raw_unbounded())
             .await
             .map_err(|_| S7Error::Timeout(self.io_timeout.as_millis() as u64))?
     }
@@ -883,9 +954,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> S7CommPlusClient<S> {
                 ));
             };
             if op == opcode::NOTIFICATION {
-                if self.notifications.len() < 256 {
-                    self.notifications.push_back(pdu.payload);
+                if self.notifications.len() >= 4096 {
+                    self.notifications.pop_front();
                 }
+                self.notifications
+                    .push_back((pdu.protocol_version, pdu.payload));
                 continue;
             }
             if !matches!(op, opcode::RESPONSE | opcode::RESPONSE2) || pdu.payload.len() < 10 {
@@ -1907,6 +1980,173 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> S7CommPlusClient<S> {
             end += 1;
         }
         end
+    }
+
+    /// Create a native S7CommPlus hardware push subscription (`CLASS_SUBSCRIPTION = 1001`)
+    /// inside the session's `SubscriptionContainer` (`session_id2`).
+    ///
+    /// Items in `items` are assigned 1-based `item_ref_id`s (`1..=items.len()`) echoed in every
+    /// incoming [`NotificationPdu`]. Multiple concurrent subscriptions on the same session are
+    /// demultiplexed by [`SubscriptionHandle::object_id`] == [`NotificationPdu::subscription_object_id`].
+    pub async fn create_subscription(
+        &mut self,
+        items: &[ItemAddress],
+        opts: SubscriptionOptions,
+    ) -> Result<SubscriptionHandle> {
+        if items.is_empty() {
+            return Err(S7Error::Argument(
+                "create_subscription requires at least one item address".into(),
+            ));
+        }
+        if self.session_id2 == 0 {
+            return Err(S7Error::Protocol(
+                "PLC session did not allocate a SubscriptionContainer (session_id2 == 0)".into(),
+            ));
+        }
+        self.maybe_renew_session_key().await?;
+
+        let relation_id = self.next_subscription_rid;
+        self.next_subscription_rid = self.next_subscription_rid.wrapping_add(1);
+        let change_counter = self.subscription_change_counter;
+        self.subscription_change_counter = self.subscription_change_counter.wrapping_add(1).max(1);
+
+        let seq = self.next_seq();
+        let iid = self.next_integrity_id(function_code::CREATE_OBJECT);
+        let req = build_create_subscription_request(
+            self.protocol_version,
+            self.session_id,
+            self.session_id2,
+            seq,
+            iid,
+            relation_id,
+            change_counter,
+            items,
+            &opts,
+        );
+        let mut body = BytesMut::with_capacity(192 + items.len() * 32);
+        req.encode(&mut body);
+        self.send_session_pdu(req.protocol_version, &body).await?;
+
+        let pdu = self
+            .recv_response_for(function_code::CREATE_OBJECT, seq)
+            .await?;
+        let res = CreateObjectResponse::decode(pdu.protocol_version, &pdu.payload)?;
+        if res.return_value != 0 {
+            if let Some(&leaked_id) = res.object_ids.first().filter(|&&id| id != 0) {
+                let _ = self.delete_subscription(leaked_id).await;
+            }
+            return Err(S7Error::PlcStatus {
+                operation: "CreateObject(Subscription)",
+                code: res.return_value,
+            });
+        }
+
+        let object_id = res.object_ids.first().copied().ok_or_else(|| {
+            S7Error::Protocol("CreateObject(Subscription) returned no SubscriptionObjectId".into())
+        })?;
+        let negotiated_cycle_time_ms = res
+            .response_object
+            .get_attribute(ids::SUBSCRIPTION_CYCLE_TIME)
+            .and_then(PValue::as_udint);
+
+        debug!(
+            subscription_object_id = format_args!("0x{object_id:08X}"),
+            relation_id = format_args!("0x{relation_id:08X}"),
+            item_count = items.len(),
+            requested_cycle_ms = opts.cycle_time_ms,
+            negotiated_cycle_ms = ?negotiated_cycle_time_ms,
+            route_mode = format_args!("0x{:02X}", opts.route_mode),
+            credit_limit = opts.credit_limit,
+            "S7CommPlus native subscription created"
+        );
+
+        Ok(SubscriptionHandle {
+            object_id,
+            relation_id,
+            cycle_time_ms: opts.cycle_time_ms,
+            negotiated_cycle_time_ms,
+            route_mode: opts.route_mode,
+            credit_limit: opts.credit_limit,
+            item_count: items.len(),
+        })
+    }
+
+    /// Update `SubscriptionCreditLimit` (`1053`) on an active native subscription.
+    ///
+    /// When `wait_response` is `false`, sets `transport_flags = 0x74` (fire-and-forget,
+    /// matching TIA Portal / `S7CommPlusDriver` flow control).
+    pub async fn set_subscription_credit_limit(
+        &mut self,
+        subscription_object_id: u32,
+        credit_limit: i16,
+        wait_response: bool,
+    ) -> Result<()> {
+        self.maybe_renew_session_key().await?;
+        let seq = self.next_seq();
+        let iid = self.next_integrity_id(function_code::SET_VARIABLE);
+        let mut req = SetVariableRequest::new(
+            self.protocol_version,
+            self.session_id,
+            seq,
+            subscription_object_id,
+            ids::SUBSCRIPTION_CREDIT_LIMIT,
+            PValue::Int(credit_limit),
+            iid,
+        );
+        req.qualifier_form = self.data_qualifier_form();
+        if !wait_response {
+            req.transport_flags = 0x74;
+        }
+        let mut body = BytesMut::with_capacity(64);
+        req.encode(&mut body);
+        self.send_session_pdu(req.protocol_version, &body).await?;
+
+        if wait_response {
+            let pdu = self
+                .recv_response_for(function_code::SET_VARIABLE, seq)
+                .await?;
+            let res = SetVariableResponse::decode(pdu.protocol_version, &pdu.payload)?;
+            if res.return_value != 0 {
+                return Err(S7Error::PlcStatus {
+                    operation: "SetVariable(SubscriptionCreditLimit)",
+                    code: res.return_value,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// Delete an active native subscription object (`DeleteObject(subscription_object_id)`).
+    pub async fn delete_subscription(&mut self, subscription_object_id: u32) -> Result<()> {
+        self.maybe_renew_session_key().await?;
+        let seq = self.next_seq();
+        let iid = self.next_integrity_id(function_code::DELETE_OBJECT);
+        let req = DeleteObjectRequest::with_mode(
+            self.protocol_version,
+            self.session_id,
+            seq,
+            subscription_object_id,
+            self.data_qualifier_form(),
+            iid,
+        );
+        let mut body = BytesMut::with_capacity(64);
+        req.encode(&mut body);
+        self.send_session_pdu(req.protocol_version, &body).await?;
+        let pdu = self
+            .recv_response_for(function_code::DELETE_OBJECT, seq)
+            .await?;
+        let res = DeleteObjectResponse::decode(
+            pdu.protocol_version,
+            &pdu.payload,
+            self.with_integrity_id,
+        )?;
+        if res.return_value != 0 {
+            return Err(S7Error::PlcStatus {
+                operation: "DeleteObject(Subscription)",
+                code: res.return_value,
+            });
+        }
+        Ok(())
     }
 
     /// Cleanly delete the server session object on the PLC.
