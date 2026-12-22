@@ -1,37 +1,41 @@
 # `s7commplus-rs`
 
+**English** | [简体中文](README.zh-CN.md)
+
+[![Crates.io](https://img.shields.io/crates/v/s7commplus-rs.svg)](https://crates.io/crates/s7commplus-rs)
+[![Docs.rs](https://docs.rs/s7commplus-rs/badge.svg)](https://docs.rs/s7commplus-rs)
 [![License: Apache-2.0 OR MIT](https://img.shields.io/badge/license-Apache--2.0%20OR%20MIT-blue.svg)](#license--attribution)
-[![Rust 1.82+](https://img.shields.io/badge/rust-1.82%2B-orange.svg)](#)
+[![Rust 1.82+](https://img.shields.io/badge/rust-1.82%2B-orange.svg)](#installation)
 [![Unsafe: Forbidden](https://img.shields.io/badge/unsafe-forbid-brightgreen.svg)](#)
 
 **Pure-Rust asynchronous Siemens S7CommPlus (`S7-1200` / `S7-1500` / `S7-PLCSIM`) protocol library** — `#![forbid(unsafe_code)]`, zero OpenSSL / C / FFI dependencies.
 
-纯 Rust 异步西门子 **S7CommPlus（S7-1200 / S7-1500 / S7-PLCSIM）** 协议栈：`#![forbid(unsafe_code)]`，零 OpenSSL / C / FFI 依赖，支持纯 Rust TLS 1.3/1.2、非 TLS V3 CSI（SessionKey）、Plain V1、密码/UMAC 认证与在线全局符号变量树浏览。
+Supports pure-Rust TLS 1.3/1.2 (`rustls`), Non-TLS V3 CSI (`SessionKey`), Plain V1, password/UMAC legitimation, online global symbolic browsing, and native hardware push subscriptions.
 
 ---
 
-## Key Capabilities / 核心能力
+## Key Capabilities
 
-- **Three Wire Transport Modes (`TransportMode`) / 三种传输模式**：
-  - **TLS 1.3 / 1.2 (`TransportMode::Tls`)**：基于纯 Rust `rustls`（`ring`）在 TPKT + ISO 8073 COTP 之上建立加密隧道；限定 `X25519` 密钥交换以适配西门子 PLC 固件，支持 TIA Portal 自签 PLC CA 校验（`CaOrListed`）、证书 SHA-256 指纹固定（`TlsVerifyMode::VerifySha256Pin`）、RFC 5705 `EXPERIMENTAL_OMS` 密钥材料导出，以及 **Legacy（SHA-1 XOR）** 与 **New UMAC（AES-256-CBC/PKCS7）** 密码认证。
-  - **Non-TLS V3 CSI / SessionKey (`TransportMode::NonTls`)**：跳过 `InitSsl`，完整内置纯 Rust HarpoS7 握手密码学，覆盖 **S7-1500 (`00`)**、**S7-1200 (`01`)** 与 **S7-PLCSIM (`03`)**（通过全部 72 组已知答案向量逐字节验证）；支持 V3 HMAC-SHA256 三模式分片校验（`Independent` / 固件 `StateResume` / PLCSIM `FeedForward`）、家族公钥自动探测、V1 密码认证与 25 分钟自动 `SessionKey` 续期。
-  - **Plain V1 & Auto-Negotiation (`TransportMode::Auto`)**：优先尝试 TLS，若目标 PLC 未启用安全 PG/PC 通信则自动回退至 Non-TLS V3 CSI 或 Plain V1。
-- **Online Global Symbolic Browsing & Typed Codecs / 在线全局符号浏览与全量数据类型**：
-  - 全量浏览（`browse_symbols`）与按块懒加载（`explore_datablocks_filtered` + `resolve_datablock_type_info` + `explore_type_info`），覆盖全部全局数据块（DB）及 5 大过程区（`IArea`、`QArea`、`MArea`、`S7Timers`、`S7Counters`）。
-  - 完整递归展开嵌套 `Struct` / `UDT` / `FB` 及一维/多维数组（自动处理 `BBOOL` 8-bit 步长对齐与结构体数组 `.1` LID 插入）。
-  - 纳秒级精度西门子 `Softdatatype` 编解码（`STRING`、`WSTRING`、`DATE`、`TIMEOFDAY`、`TIME`、`S5TIME`、`DATE_AND_TIME`、`LTIME`、`LTOD`、`LDT`、`DTL`、标量与数组），并按硬件写入规范（`WriteForm`）精确编码。
-  - 经典非优化 DB 原始字节区间读写（`read_classic_db` / `write_classic_db`，`LID = [3, offset, len]`）。
-- **Native Hardware Push Subscriptions (`CLASS_SUBSCRIPTION = 1001` & `0x33 Notification`) / 原生硬件推送订阅**：
-  - 支持在会话 `SubscriptionContainer` 内创建原生推送订阅（`create_subscription`），支持 **`RouteMode = 0x20`（纯变更 RBE 硬件推送）** 与 **`0x14`（周期心跳）**，支持 **`CreditLimit = -1`（无限推送免续约）** 及有限额度流控（`set_subscription_credit_limit`）。
-  - 完整解码 `opcode::NOTIFICATION (0x33)`（含 S7-1500 微秒级 PLC UTC 时间戳、`0x9B` VLQ / S7-1200 `0x92` 项引用、逐点错误码与可选报警对象），支持单条连接内多订阅按 `subscription_object_id` 多路复用与 `delete_subscription` 槽位回收。
-  - `CotpStream::recv_dt` 与 `recv_notification()` 均实现 **100% Cancel-Safe**，可直接放入 `tokio::select!` 与并发 `read_multi` / `write_multi` 无锁共存。
-- **Protocol Conformance & Testability / 协议一致性与可测试性**：
-  - 对齐 `s7commplus-lean` 线协议不变量与真实 S7-1500 `DB_AllTypes_Std` 浏览样本：支持 `0x80`/`0x90` 标志位、`opcode::RESPONSE2`、条件 `PObject::attribute_flags`、请求响应间交错 `SystemEvent (0xFE)` 与异步 `0x33` 通知缓存、严格 VLQ 溢出校验，以及按协商 `tags_per_read_max` + `max_request_bytes` 双约束自动分批。
-  - `CotpStream<S>` 与 `S7CommPlusClient<S>` 均泛型化支持任意 `AsyncRead + AsyncWrite + Unpin`，支持基于 `tokio::io::duplex` 的零网络端到端仿真 PLC 测试。
+- **Three Wire Transport Modes (`TransportMode`)**:
+  - **TLS 1.3 / 1.2 (`TransportMode::Tls`)**: Pure-Rust `rustls` (`ring`) encrypted tunnel over TPKT + ISO 8073 COTP; constrains key exchange to `X25519` for Siemens PLC firmware compatibility; supports TIA Portal self-signed PLC CA verification (`CaOrListed`), SHA-256 certificate fingerprint pinning (`TlsVerifyMode::VerifySha256Pin`), RFC 5705 `EXPERIMENTAL_OMS` keying material export, and both **Legacy (SHA-1 XOR)** and **New UMAC (AES-256-CBC/PKCS7)** password legitimation.
+  - **Non-TLS V3 CSI / SessionKey (`TransportMode::NonTls`)**: Skips `InitSsl` with built-in pure-Rust HarpoS7 handshake cryptography covering **S7-1500 (`00`)**, **S7-1200 (`01`)**, and **S7-PLCSIM (`03`)** (byte-exact verified against all 72 known-answer vectors); supports all three V3 HMAC-SHA256 fragmentation modes (`Independent` / firmware `StateResume` / PLCSIM `FeedForward`), automatic family public-key detection, V1 password legitimation, and automatic 25-minute `SessionKey` renewal.
+  - **Plain V1 & Auto-Negotiation (`TransportMode::Auto`)**: Attempts TLS first and automatically falls back to Non-TLS V3 CSI or Plain V1 when Secure PG/PC communication is disabled on the target PLC.
+- **Online Global Symbolic Browsing & Typed Codecs**:
+  - Full browsing (`browse_symbols`) and per-block lazy loading (`explore_datablocks_filtered` + `resolve_datablock_type_info` + `explore_type_info`) across all global Data Blocks (DBs) and the 5 process areas (`IArea`, `QArea`, `MArea`, `S7Timers`, `S7Counters`).
+  - Complete recursive expansion of nested `Struct` / `UDT` / `FB` definitions and 1D/multi-dimensional arrays (automatically handling `BBOOL` 8-bit stride alignment and `.1` LID insertion for struct arrays).
+  - Nanosecond-precision Siemens `Softdatatype` codecs (`STRING`, `WSTRING`, `DATE`, `TIMEOFDAY`, `TIME`, `S5TIME`, `DATE_AND_TIME`, `LTIME`, `LTOD`, `LDT`, `DTL`, scalars, and arrays) with hardware-accurate `WriteForm` encoding.
+  - Classic non-optimized DB raw byte range reads and writes (`read_classic_db` / `write_classic_db`, `LID = [3, offset, len]`).
+- **Native Hardware Push Subscriptions (`CLASS_SUBSCRIPTION = 1001` & `0x33 Notification`)**:
+  - Creates native PLC push subscriptions inside the session `SubscriptionContainer` (`create_subscription`), supporting **`RouteMode = 0x20` (on-change-only RBE hardware push)** and **`0x14` (periodic heartbeat)**, plus **`CreditLimit = -1` (unlimited push without retriggering)** and finite credit flow control (`set_subscription_credit_limit`).
+  - Full decoding of `opcode::NOTIFICATION (0x33)` (including S7-1500 microsecond PLC UTC timestamps, `0x9B` VLQ / S7-1200 `0x92` item references, per-item error codes, and optional alarm objects), supporting multi-subscription multiplexing by `subscription_object_id` on a single connection and slot reclamation via `delete_subscription`.
+  - Both `CotpStream::recv_dt` and `recv_notification()` are **100% cancel-safe** and can be driven concurrently inside `tokio::select!` alongside `read_multi` / `write_multi`.
+- **Protocol Conformance & Testability**:
+  - Aligns with `s7commplus-lean` wire invariants and real S7-1500 `DB_AllTypes_Std` browse captures: supports `0x80`/`0x90` flags, `opcode::RESPONSE2`, conditional `PObject::attribute_flags`, interleaved `SystemEvent (0xFE)` and asynchronous `0x33` notification buffering between request/response exchanges, strict VLQ overflow checks, and dual-constraint automatic batch chunking (`tags_per_read_max` + `max_request_bytes`).
+  - Both `CotpStream<S>` and `S7CommPlusClient<S>` are generic over any `AsyncRead + AsyncWrite + Unpin`, enabling zero-network end-to-end mock PLC testing via `tokio::io::duplex`.
 
 ---
 
-## Protocol & Controller Matrix / 协议与控制器支持矩阵
+## Protocol & Controller Matrix
 
 | Transport / Security Mode | Target Controllers | Wire Version | Auth / Legitimation |
 | :--- | :--- | :--- | :--- |
@@ -42,13 +46,19 @@
 
 ---
 
-## Installation / 安装使用
+## Installation
 
-Add `s7commplus-rs` to your `Cargo.toml` directly from GitHub:
+Add `s7commplus-rs` from [crates.io](https://crates.io/crates/s7commplus-rs):
+
+```bash
+cargo add s7commplus-rs
+```
+
+Or add it to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-s7commplus-rs = { git = "https://github.com/huishuo-infotech/s7commplus-rs.git", tag = "v0.3.0" }
+s7commplus-rs = "0.3"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
@@ -56,7 +66,7 @@ Minimum Supported Rust Version (MSRV): **Rust 1.82** (`edition = "2021"`).
 
 ---
 
-## Quick Start / 快速上手
+## Quick Start
 
 ### 1. Auto-Negotiate, Browse Symbols, and Read/Write Typed Tags
 
@@ -168,7 +178,7 @@ client.disconnect().await?;
 # }
 ```
 
-### 4. CLI Example / 命令行示例
+### 4. CLI Example
 
 ```bash
 # Default TLS mode — list DataBlocks and read sample items
@@ -186,7 +196,7 @@ cargo run --example read_datablocks -- 10.10.10.10:102 --ca-pem /path/to/plc-ca.
 
 ---
 
-## Crate Architecture / 模块结构
+## Crate Architecture
 
 ```text
 src/
@@ -209,7 +219,7 @@ src/
 
 ---
 
-## Testing & Verification / 测试与验证
+## Testing & Verification
 
 Run the full test suite (no physical PLC required):
 
@@ -224,14 +234,14 @@ Included test suites:
 
 ---
 
-## Disclaimer & Safety Notice / 免责声明与安全提示
+## Disclaimer & Safety Notice
 
-- **Unofficial Implementation**: Siemens, SIMATIC, S7-1200, S7-1500, S7-PLCSIM, and TIA Portal are registered trademarks of Siemens AG. This project is an independent, unofficial implementation of the S7CommPlus protocol maintained by **Huishuo Tech (辉烁科技)** and contributors, and is **not affiliated with, endorsed by, or supported by Siemens AG**.
+- **Unofficial Implementation**: Siemens, SIMATIC, S7-1200, S7-1500, S7-PLCSIM, and TIA Portal are registered trademarks of Siemens AG. This project is an independent, unofficial implementation of the S7CommPlus protocol maintained by **Huishuo InfoTech** and contributors, and is **not affiliated with, endorsed by, or supported by Siemens AG**.
 - **Industrial Safety**: Always validate read/write behavior against isolated test controllers or PLCSIM before connecting to production equipment. Never rely on unofficial protocol libraries for safety-critical (SIL / Fail-Safe) control loops.
 
 ---
 
-## License & Attribution / 开源许可与致谢
+## License & Attribution
 
 Dual-licensed under either of:
 
