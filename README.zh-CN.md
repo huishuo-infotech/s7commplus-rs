@@ -227,6 +227,8 @@ src/
 RUSTFLAGS="-D warnings" cargo test --all-targets
 ```
 
+> **Windows 构建提示**：在 Windows 下推荐使用默认的 **`x86_64-pc-windows-msvc`** 工具链（CI 已覆盖验证）。若受限必须使用 **`x86_64-pc-windows-gnu`**（MinGW）工具链，请添加 `-j 1`（例如 `cargo build -j 1` / `cargo test -j 1`），以规避并行编译 `windows-sys` 及 `cc`（`ring`）时的 Windows GNU jobserver 命名管道死锁问题。
+
 包含的测试套件：
 - **`tests/conformance_vectors.rs`**：验证全部 **72 组 HarpoS7 SessionKey 已知答案向量**（S7-1500、S7-1200、S7-PLCSIM）、真实 S7-1500 **`DB_AllTypes_Std`** 符号浏览展开、`s7commplus-lean` 线协议编解码不变量及 `WriteForm` / `Softdatatype` 往返测试。
 - **`tests/golden_capture.rs`**：验证 TPKT/COTP 帧、VLQ/PValue 编码以及 `InitSsl`、`CreateObject`、`Explore`、`GetMultiVariables`、`SetMultiVariables` PDU 字节级布局。
@@ -236,7 +238,7 @@ RUSTFLAGS="-D warnings" cargo test --all-targets
 
 ## 免责声明与安全提示
 
-- **非官方实现**：Siemens、SIMATIC、S7-1200、S7-1500、S7-PLCSIM 与 TIA Portal 为 Siemens AG 注册商标。本项目为 **辉烁科技（Huishuo InfoTech）** 与社区贡献者维护的独立非官方 S7CommPlus 协议实现，与 Siemens AG **无隶属、背书或支持关系**。
+- **非官方实现**：Siemens、SIMATIC、S7-1200、S7-1500、S7-PLCSIM 与 TIA Portal 为 Siemens AG 注册商标。本项目为 **辉烁科技（Huishuo Tech）** 与社区贡献者维护的独立非官方 S7CommPlus 协议实现，与 Siemens AG **无隶属、背书或支持关系**。
 - **工业安全**：接入生产设备前请务必先在隔离测试控制器或 PLCSIM 上充分验证读写行为。切勿将非官方协议库用于安全关键（SIL / 故障安全 Fail-Safe）控制回路。
 
 ---

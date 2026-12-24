@@ -227,6 +227,8 @@ Run the full test suite (no physical PLC required):
 RUSTFLAGS="-D warnings" cargo test --all-targets
 ```
 
+> **Windows Build Note**: On Windows, use the default **`x86_64-pc-windows-msvc`** toolchain (verified in CI). If you build with **`x86_64-pc-windows-gnu`** (MinGW), pass `-j 1` (e.g., `cargo build -j 1` / `cargo test -j 1`) to avoid the Windows GNU Cargo jobserver named-pipe deadlock when compiling `windows-sys` and `cc` (`ring`) in parallel.
+
 Included test suites:
 - **`tests/conformance_vectors.rs`**: Verifies all **72 HarpoS7 SessionKey known-answer vectors** (S7-1500, S7-1200, S7-PLCSIM), real S7-1500 **`DB_AllTypes_Std`** symbolic browse expansion, `s7commplus-lean` wire codec invariants, and `WriteForm` / `Softdatatype` roundtrips.
 - **`tests/golden_capture.rs`**: Verifies wire-exact TPKT/COTP framing, VLQ/PValue encoding, `InitSsl`, `CreateObject`, `Explore`, `GetMultiVariables`, and `SetMultiVariables` PDU byte layouts.
@@ -236,7 +238,7 @@ Included test suites:
 
 ## Disclaimer & Safety Notice
 
-- **Unofficial Implementation**: Siemens, SIMATIC, S7-1200, S7-1500, S7-PLCSIM, and TIA Portal are registered trademarks of Siemens AG. This project is an independent, unofficial implementation of the S7CommPlus protocol maintained by **Huishuo InfoTech** and contributors, and is **not affiliated with, endorsed by, or supported by Siemens AG**.
+- **Unofficial Implementation**: Siemens, SIMATIC, S7-1200, S7-1500, S7-PLCSIM, and TIA Portal are registered trademarks of Siemens AG. This project is an independent, unofficial implementation of the S7CommPlus protocol maintained by **Huishuo Tech** and contributors, and is **not affiliated with, endorsed by, or supported by Siemens AG**.
 - **Industrial Safety**: Always validate read/write behavior against isolated test controllers or PLCSIM before connecting to production equipment. Never rely on unofficial protocol libraries for safety-critical (SIL / Fail-Safe) control loops.
 
 ---

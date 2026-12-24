@@ -29,3 +29,12 @@ jobs:
         run: cargo doc --no-deps
       - name: Run clippy
         run: cargo clippy --all-targets -- -D warnings
+
+  windows-msvc:
+    name: Windows (MSVC) Build & Test
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Run unit & integration tests (x86_64-pc-windows-msvc)
+        run: cargo test --all-targets
